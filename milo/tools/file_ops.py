@@ -1,136 +1,88 @@
+"""Small text edits with stale-preview protection."""
+
 import difflib
 import os
-from pathlib import Path
+import tempfile
 
-from milo.safety import RISK_HIGH, confirm, tool
+from milo.policy import workspace
+from milo.safety import RISK_HIGH, Action, tool
 
-WORKSPACE_ROOT = Path(os.getcwd()).resolve()
 
-def _validate_path(file_path: str) -> Path:
-    """Ensure the target path stays strictly inside the workspace root."""
-    target_path = (WORKSPACE_ROOT / file_path).resolve()
-    if not target_path.is_relative_to(WORKSPACE_ROOT):
-        raise ValueError(f"Security Error: Access denied for path outside workspace: {file_path}")
-    return target_path
+def _snapshot(path):
+    if not path.exists():
+        return None
+    if not path.is_file() or path.stat().st_size > 128 * 1024:
+        raise ValueError("Expected a small file")
+    return path.read_bytes()
 
-def _safe_read_text(file_path: Path) -> str:
-    """Safely read text handling various encodings, BOMs, and legacy formats."""
-    for enc in ("utf-8", "utf-8-sig", "latin-1"):
-        try:
-            return file_path.read_text(encoding=enc)
-        except UnicodeDecodeError:
-            continue
-    # Ultimate fallback if all decoders fail
-    return file_path.read_bytes().decode("latin-1", errors="replace")
 
-def _colorize_diff(diff_text: str) -> str:
-    """Transform a plain unified diff into a GitHub-style colored terminal diff."""
-    colored_lines = []
-    for line in diff_text.splitlines():
-        if line.startswith("+") and not line.startswith("+++"):
-            # Green for added lines
-            colored_lines.append(f"\033[32m{line}\033[0m")
-        elif line.startswith("-") and not line.startswith("---"):
-            # Red for deleted lines
-            colored_lines.append(f"\033[31m{line}\033[0m")
-        elif line.startswith("@@"):
-            # Cyan for chunk/hunk location headers
-            colored_lines.append(f"\033[36m{line}\033[0m")
-        elif line.startswith(("---", "+++")):
-            # Bold for file paths
-            colored_lines.append(f"\033[1m{line}\033[0m")
-        else:
-            # Dim gray for unchanged context lines
-            colored_lines.append(f"\033[90m{line}\033[0m")
-    return "\n".join(colored_lines)
-
-def _get_diff(old_content: str, new_content: str, filepath: str) -> str:
-    """Generate a GitHub-style colored unified diff between old and new content."""
-    diff = difflib.unified_diff(
-        old_content.splitlines(),
-        new_content.splitlines(),
-        fromfile=f"a/{filepath}",
-        tofile=f"b/{filepath}",
-        lineterm=""
+def _edit(path, content, target=None):
+    dest = workspace(path)
+    original = _snapshot(dest)
+    old = (original or b"").decode("utf-8")
+    if target is not None:
+        if not target or old.count(target) != 1:
+            raise ValueError("Expected one matching block")
+        content = old.replace(target, content, 1)
+    data = content.encode("utf-8")
+    if len(data) > 128 * 1024 or b"\0" in data:
+        raise ValueError("Expected small text file")
+    if original == data:
+        return "No changes"
+    diff = "\n".join(
+        difflib.unified_diff(
+            [repr(line) for line in old.splitlines(True)],
+            [repr(line) for line in content.splitlines(True)],
+            lineterm="",
+        )
     )
-    raw_diff = "\n".join(diff)
-    if not raw_diff:
-        return "(No textual differences)"
-    return _colorize_diff(raw_diff)
 
-@tool(risk=RISK_HIGH)
+    def perform():
+        if _snapshot(workspace(dest)) != original:
+            raise ValueError("File changed since preview")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+            temp = workspace(tmp.name)
+            try:
+                tmp.write(data)
+                tmp.close()
+                if _snapshot(workspace(dest)) != original:
+                    raise ValueError("Stale preview")
+                if original is not None:
+                    temp.chmod(dest.stat().st_mode)
+                os.replace(temp, dest)
+            finally:
+                temp.unlink(missing_ok=True)
+        return f"Wrote {dest.name}"
+
+    verb = "Create" if original is None else "Overwrite"
+    return Action(f"{verb} {dest}\n{diff}", perform)
+
+
+@tool(risk=RISK_HIGH, prepared=True)
 def write_file(path: str, content: str) -> str:
-    """
-    Create a new file or completely overwrite an existing file with new content.
-    Marked as RISK_HIGH to require manual user confirmation and diff preview.
-    """
-    try:
-        file_path = _validate_path(path)
-        
-        if file_path.exists():
-            old_content = _safe_read_text(file_path)
-            diff_text = _get_diff(old_content, content, path)
-            action_desc = f"OVERWRITE FILE: {path}\n\n--- Diff Preview ---\n{diff_text}\n--------------------"
-        else:
-            action_desc = f"CREATE NEW FILE: {path} ({len(content)} characters)"
+    """Create or replace a UTF-8 workspace file after preview."""
+    return _edit(path, content)
 
-        if not confirm(action_desc):
-            return f"Cancelled: User aborted writing to {path}."
-            
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content, encoding="utf-8")
-        return f"Successfully wrote {len(content)} characters to {path}"
-    except Exception as e:
-        return f"Error writing file {path}: {e!s}"
 
-@tool(risk=RISK_HIGH)
+@tool(risk=RISK_HIGH, prepared=True)
 def patch_code(path: str, target: str, replacement: str) -> str:
-    """
-    Perform a precise search-and-replace code patch on an existing file.
-    Marked as RISK_HIGH to require manual user confirmation and diff preview.
-    """
-    try:
-        file_path = _validate_path(path)
-        if not file_path.exists():
-            return f"Error: File {path} does not exist."
-            
-        original_content = _safe_read_text(file_path)
-        
-        if target not in original_content:
-            return f"Error: Target text block not found in {path}. Make sure the target string matches exactly."
-            
-        updated_content = original_content.replace(target, replacement, 1)
-        
-        diff_text = _get_diff(original_content, updated_content, path)
-        action_desc = f"PATCH FILE: {path}\n\n--- Diff Preview ---\n{diff_text}\n--------------------"
-        
-        if not confirm(action_desc):
-            return f"Cancelled: User aborted patching {path}."
-            
-        file_path.write_text(updated_content, encoding="utf-8")
-        
-        return f"Successfully patched {path}."
-    except Exception as e:
-        return f"Error patching file {path}: {e!s}"
+    """Replace exactly one occurrence in an existing UTF-8 file."""
+    return _edit(path, replacement, target)
 
-@tool(risk=RISK_HIGH)
+
+@tool(risk=RISK_HIGH, prepared=True)
 def delete_file(path: str) -> str:
-    """
-    Permanently delete a file from the workspace.
-    Marked as RISK_HIGH to require manual user confirmation.
-    """
-    try:
-        file_path = _validate_path(path)
-        if not file_path.exists():
-            return f"Error: File {path} does not exist."
-        if not file_path.is_file():
-            return f"Error: {path} is not a valid file."
-            
-        action_desc = f"Permanently delete file: {path}"
-        if not confirm(action_desc):
-            return f"Cancelled: User aborted deleting {path}."
-            
-        file_path.unlink()
-        return f"Successfully deleted {path}."
-    except Exception as e:
-        return f"Error deleting file {path}: {e!s}"
+    """Permanently delete a small workspace file after approval."""
+    dest = workspace(path)
+    original = _snapshot(dest)
+    if original is None:
+        raise FileNotFoundError
+
+    def perform():
+        if _snapshot(workspace(dest)) != original:
+            raise ValueError("Stale preview")
+        dest.unlink()
+        return f"Deleted {dest.name}"
+
+    return Action(f"Permanently delete {dest}", perform)

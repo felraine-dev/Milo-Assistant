@@ -7,20 +7,24 @@ import os
 import shutil
 import sys
 
-from milo.safety import RISK_HIGH, execute, spawn_console, tool
+from milo.policy import workspace
+from milo.process import command as prepare_command
+from milo.safety import RISK_HIGH, tool
 
 _PYTHON_MARKERS = ("pyproject.toml", "requirements.txt", "setup.py", "Pipfile")
 
 
 def _directory(path: str) -> str | None:
-    resolved = os.path.abspath(path)
+    resolved = str(workspace(path))
     if os.path.isdir(resolved):
         return resolved
     return None
 
 
 def _is_python_project(path: str) -> bool:
-    return any(os.path.isfile(os.path.join(path, name)) for name in _PYTHON_MARKERS)
+    return any(
+        workspace(os.path.join(path, name)).is_file() for name in _PYTHON_MARKERS
+    )
 
 
 def _venv_python(path: str) -> str | None:
@@ -29,13 +33,15 @@ def _venv_python(path: str) -> str | None:
             candidate = os.path.join(path, folder, "Scripts", "python.exe")
         else:
             candidate = os.path.join(path, folder, "bin", "python")
-        if os.path.isfile(candidate):
+        if workspace(candidate).is_file():
             return candidate
     return None
 
 
 def _package_scripts(path: str) -> tuple[dict[str, str] | None, str | None]:
-    package_path = os.path.join(path, "package.json")
+    package_path = workspace(os.path.join(path, "package.json"))
+    if package_path.exists() and package_path.stat().st_size > 1024 * 1024:
+        return None, "package.json too large"
     if not os.path.isfile(package_path):
         return None, None
     try:
@@ -43,6 +49,8 @@ def _package_scripts(path: str) -> tuple[dict[str, str] | None, str | None]:
             data = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         return None, f"Could not read package.json: {exc}"
+    if not isinstance(data, dict):
+        return None, "Invalid package.json object"
     scripts = data.get("scripts")
     if not isinstance(scripts, dict):
         return {}, None
@@ -58,7 +66,7 @@ def _report(path: str) -> str:
     python_project = _is_python_project(path)
     venv_python = _venv_python(path)
     scripts, package_error = _package_scripts(path)
-    has_manage = os.path.isfile(os.path.join(path, "manage.py"))
+    has_manage = workspace(os.path.join(path, "manage.py")).is_file()
     lines = [
         f"Path: {path}",
         f"Python project: {'yes' if python_project else 'no'}",
@@ -77,7 +85,7 @@ def _report(path: str) -> str:
 
 def _launcher(path: str, target: str) -> tuple[list[str] | None, str, str]:
     scripts, package_error = _package_scripts(path)
-    has_manage = os.path.isfile(os.path.join(path, "manage.py"))
+    has_manage = workspace(os.path.join(path, "manage.py")).is_file()
     npm_script = None
     if scripts:
         if "dev" in scripts:
@@ -91,11 +99,17 @@ def _launcher(path: str, target: str) -> tuple[list[str] | None, str, str]:
         return None, "", package_error
 
     want_npm = target == "npm" or (target == "auto" and npm_script and not has_manage)
-    want_django = target == "django" or (target == "auto" and has_manage and not npm_script)
+    want_django = target == "django" or (
+        target == "auto" and has_manage and not npm_script
+    )
     if target == "auto" and npm_script and has_manage:
-        return None, "", (
-            "Both a Node dev/start script and manage.py exist. "
-            "Ask which to start, then call launch_workspace with target 'npm' or 'django'."
+        return (
+            None,
+            "",
+            (
+                "Both a Node dev/start script and manage.py exist. "
+                "Ask which to start, then call launch_workspace with target 'npm' or 'django'."
+            ),
         )
     if want_npm:
         if not npm_script or scripts is None:
@@ -143,7 +157,7 @@ def inspect_workspace(path: str = ".") -> str:
     return f"{report}\nLauncher: {launch_note}"
 
 
-@tool(risk=RISK_HIGH)
+@tool(risk=RISK_HIGH, prepared=True)
 def prepare_workspace(path: str = ".") -> str:
     """Create a virtualenv for a Python project that does not have one.
 
@@ -171,11 +185,10 @@ def prepare_workspace(path: str = ".") -> str:
         f"Dependencies will not be installed.\n"
         f"--------------------------------"
     )
-    result = execute([sys.executable, "-m", "venv", "venv"], cwd=resolved, action=action)
-    return f"{report}\n\n{result}"
+    return prepare_command("venv", [], resolved, action)
 
 
-@tool(risk=RISK_HIGH)
+@tool(risk=RISK_HIGH, prepared=True)
 def launch_workspace(path: str = ".", target: str = "auto") -> str:
     """Start an allowlisted dev server in a new console after confirmation.
 
@@ -192,4 +205,8 @@ def launch_workspace(path: str = ".", target: str = "auto") -> str:
     command, detail, unavailable = _launcher(resolved, target)
     if command is None:
         return unavailable
-    return spawn_console(command, cwd=resolved, action=detail)
+    return (
+        prepare_command("npm", command[1:], resolved, detail)
+        if command[0] == "npm"
+        else prepare_command("django", [], resolved, detail)
+    )

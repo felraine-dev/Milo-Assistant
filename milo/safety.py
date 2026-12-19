@@ -1,131 +1,105 @@
-"""Confirmation gates for actions that change the machine or start a process."""
-
-from __future__ import annotations
+"""Approval boundaries for local actions and outbound observations."""
 
 import os
-import shutil
-import subprocess
+import re
 from collections.abc import Callable
-from typing import TypeVar
-
-F = TypeVar("F", bound=Callable[..., str])
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
+from time import monotonic
 
 RISK_LOW = "low"
 RISK_HIGH = "high"
+deadline = ContextVar("deadline", default=float("inf"))
+approver = ContextVar("approver", default=None)
 
 
-def tool(*, risk: str = RISK_LOW) -> Callable[[F], F]:
-    """Mark a function for discovery.
+class Cancelled(Exception):
+    pass
 
-    High-risk tools must call execute() or spawn_console() before any side effect.
-    Those helpers prompt in the terminal and refuse to continue without a yes.
-    """
 
-    def decorator(fn: F) -> F:
-        note = (
-            "\n\nRisk: high. Any command it runs asks for confirmation in the terminal first."
-            if risk == RISK_HIGH
-            else "\n\nRisk: low. Read-only."
-        )
-        fn.__doc__ = (fn.__doc__ or "") + note
-        fn._milo_tool = True  # type: ignore[attr-defined]
-        fn._milo_risk = risk  # type: ignore[attr-defined]
-        return fn
+def redact(text):
+    for key, value in os.environ.items():
+        if (
+            value
+            and len(value) >= 6
+            and re.search("KEY|TOKEN|SECRET|PASSWORD", key, re.IGNORECASE)
+        ):
+            text = text.replace(value, "[redacted]")
+    return re.sub(
+        r"(?im)(?:api[_-]?key|password|token|secret|authorization)[\"']?\s*[:=].*",
+        "[redacted]",
+        text,
+    )
+
+
+def display(text):
+    return "".join(c if c.isprintable() or c == "\n" else ascii(c)[1:-1] for c in text)
+
+
+def confirm(action):
+    print(f"\n[Milo] Confirmation required\n{action}\n")
+    return input("Proceed? [y/N]: ").strip().lower() in {"y", "yes"}
+
+
+def approve(action):
+    ask = approver.get()
+    try:
+        if ask is None or ask(display(redact(action))) is not True:
+            raise Cancelled
+    except (OSError, EOFError, KeyboardInterrupt) as exc:
+        raise Cancelled from exc
+    if monotonic() >= deadline.get():
+        raise TimeoutError
+
+
+@dataclass(frozen=True)
+class Action:
+    preview: str
+    perform: Callable
+
+
+def tool(*, risk=RISK_LOW, prepared=False):
+    """Prepared tools perform only validation before returning an Action."""
+    if risk not in (RISK_HIGH, RISK_LOW) or prepared and risk != RISK_HIGH:
+        raise ValueError("Invalid risk")
+
+    def decorator(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            if prepared:
+                plan = fn(*args, **kwargs)
+                if isinstance(plan, Action):
+                    approve(plan.preview)
+                    return plan.perform()
+                return plan
+            if risk == RISK_HIGH:
+                approve(f"Run {fn.__name__} with {args!r} {kwargs!r}")
+            return fn(*args, **kwargs)
+
+        guarded._milo_tool = True
+        guarded._milo_risk = risk
+        return guarded
 
     return decorator
 
 
-def confirm(action: str) -> bool:
-    """Ask the person at the terminal before a high-impact action."""
-    print(f"\n[Milo] Confirmation required\n{action.strip()}\n")
+def dispatch(fn, args, end):
+    if not getattr(fn, "_milo_tool", False) or getattr(fn, "_milo_risk", None) not in (
+        RISK_HIGH,
+        RISK_LOW,
+    ):
+        raise Cancelled
+    token = deadline.set(end)
     try:
-        answer = input("Proceed? [y/N]: ")
-    except EOFError:
-        print("Cancelled.")
-        return False
-    approved = answer.strip().lower() in {"y", "yes"}
-    if not approved:
-        print("Cancelled.")
-    return approved
+        return fn(**args)
+    finally:
+        deadline.reset(token)
 
 
-def _validate_argv(argv: list[str]) -> str | None:
-    if not argv or not all(isinstance(part, str) and part.strip() for part in argv):
-        return "Refusing to run an empty or invalid command."
-    return None
-
-
-def _resolve_argv(argv: list[str]) -> list[str] | str:
-    """Resolve the executable. Windows .cmd launchers go through a quoted cmd /c line."""
-    resolved = shutil.which(argv[0]) or argv[0]
-    if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
-        command_line = subprocess.list2cmdline([resolved, *argv[1:]])
-        return ["cmd", "/c", command_line]
-    if shutil.which(argv[0]) or os.path.isfile(resolved):
-        return [resolved, *argv[1:]]
-    return f"Executable not found: {argv[0]}"
-
-
-def execute(argv: list[str], cwd: str, action: str, timeout: int = 120) -> str:
-    """Run an allowlisted command after confirmation. Never uses a shell."""
-    invalid = _validate_argv(argv)
-    if invalid:
-        return invalid
-    if not os.path.isdir(cwd):
-        return f"Directory not found: {cwd}"
-    if not confirm(action):
-        return f"Cancelled. Did not run: {' '.join(argv)}"
-
-    resolved = _resolve_argv(argv)
-    if isinstance(resolved, str):
-        return resolved
-    try:
-        result = subprocess.run(
-            resolved,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-            shell=False,
-            timeout=timeout,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        return f"Command failed ({' '.join(argv)}): {detail}"
-    except subprocess.TimeoutExpired:
-        return f"Command timed out after {timeout}s: {' '.join(argv)}"
-    except FileNotFoundError:
-        return f"Executable not found: {argv[0]}"
-
-    output = (result.stdout or "").strip()
-    return output or f"Completed: {' '.join(argv)}"
-
-
-def spawn_console(argv: list[str], cwd: str, action: str) -> str:
-    """Start an allowlisted command in a new console after confirmation."""
-    invalid = _validate_argv(argv)
-    if invalid:
-        return invalid
-    if not os.path.isdir(cwd):
-        return f"Directory not found: {cwd}"
-    if not confirm(action):
-        return f"Cancelled. Did not start: {' '.join(argv)}"
-
-    resolved = _resolve_argv(argv)
-    if isinstance(resolved, str):
-        return resolved
-
-    popen_kwargs: dict = {"cwd": cwd, "shell": False}
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    else:
-        popen_kwargs["start_new_session"] = True
-    try:
-        process = subprocess.Popen(resolved, **popen_kwargs)
-    except FileNotFoundError:
-        return f"Executable not found: {argv[0]}"
-    except OSError as exc:
-        return f"Failed to start {' '.join(argv)}: {exc}"
-    return f"Started PID {process.pid}: {' '.join(argv)}"
+def share(name, result):
+    value = redact(result)[:8192]
+    if len(result) > 8192:
+        value += "\n[truncated]"
+    approve(f"Send {name} result to Gemini?\n{value}")
+    return value

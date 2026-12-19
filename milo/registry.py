@@ -46,4 +46,9 @@ def load_tools() -> list[Callable[..., str]]:
     discovered.sort(key=lambda fn: (fn.__module__, fn.__name__))
     if not discovered:
         raise RuntimeError("No Milo tools found. Decorate functions with @tool.")
+    names = set()
+    for fn in discovered:
+        if fn.__name__ in names:
+            raise ValueError(f"Duplicate tool: {fn.__name__}")
+        names.add(fn.__name__)
     return discovered
