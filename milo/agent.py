@@ -1,11 +1,117 @@
-"""Bounded manual Gemini tool dispatch."""
+"""Bounded manual Gemini dispatch with turn-local replay protection."""
 
 from inspect import signature
-from time import monotonic
+from time import monotonic, sleep
+from typing import get_type_hints
 
+import httpx
 from google.genai import types
 
-from milo.safety import Cancelled, dispatch, redact, share
+from milo import policy
+from milo.safety import RISK_HIGH, Cancelled, Failure, dispatch, effect, redact, share
+
+
+class RunStopped(Exception):
+    """A safe explanation for the CLI."""
+
+
+def _check(end):
+    if monotonic() >= end:
+        raise RunStopped("Agent deadline exceeded")
+
+
+def _transient(exc):
+    return isinstance(
+        exc, (TimeoutError, ConnectionError, httpx.TransportError)
+    ) or getattr(exc, "code", None) in (408, 429, 500, 502, 503, 504)
+
+
+def _retry(operation, end, enabled=True):
+    for attempt in range(3):
+        _check(end)
+        try:
+            return operation()
+        except Exception as exc:
+            delay = 0.25 * (2**attempt)
+            if (
+                not enabled
+                or not _transient(exc)
+                or attempt == 2
+                or monotonic() + delay >= end
+            ):
+                raise
+            sleep(delay)
+
+
+def _validate(fn, args):
+    if fn is None:
+        raise ValueError("Unknown tool")
+    bound = signature(fn).bind(**args)
+    hints = get_type_hints(fn)
+    limits = {"top_k": 10, "max_results": 10, "limit": 30, "page": 10000}
+    for key, value in bound.arguments.items():
+        if key in hints and type(value) is not hints[key]:
+            raise TypeError(key)
+        if key in limits and hints.get(key) is int and not 1 <= value <= limits[key]:
+            raise ValueError(key)
+        if isinstance(value, str) and len(value) > 131072:
+            raise ValueError(key)
+
+
+def _execute(fn, name, args, end):
+    try:
+        _validate(fn, args)
+    except (TypeError, ValueError):
+        return {
+            "error": "Unknown tool"
+            if fn is None
+            else "Invalid arguments. Check the tool schema.",
+            "status": "invalid",
+            "retryable": False,
+            "effect": "none",
+        }
+    high = getattr(fn, "_milo_risk", None) == RISK_HIGH
+    token = effect.set("none")
+    try:
+        result = _retry(lambda: dispatch(fn, args, end), end, enabled=not high)
+        _check(end)
+        value = share(name, str(result))
+        failed = isinstance(result, Failure)
+        return {
+            "error" if failed else "result": value,
+            "status": "failed" if failed else "success",
+            "retryable": False,
+            "effect": effect.get(),
+        }
+    except (Cancelled, KeyboardInterrupt, EOFError, RunStopped):
+        raise
+    except Exception as exc:  # noqa: BLE001 - isolate tool and provider errors
+        return {
+            "error": f"{type(exc).__name__}: tool failed",
+            "status": "failed",
+            "retryable": not high and _transient(exc),
+            "effect": effect.get(),
+        }
+    finally:
+        effect.reset(token)
+
+
+def _calls(response):
+    if response is None or not hasattr(response, "function_calls"):
+        raise RunStopped("Malformed provider response")
+    if getattr(getattr(response, "prompt_feedback", None), "block_reason", None):
+        raise RunStopped("Provider blocked the prompt")
+    if hasattr(response, "candidates"):
+        if not response.candidates:
+            raise RunStopped("Provider returned no candidates")
+        reason = response.candidates[0].finish_reason
+        if reason and reason != "STOP":
+            raise RunStopped("Provider blocked or truncated the response")
+    calls = tuple(response.function_calls or ())
+    for call in calls:
+        if not isinstance(call.name, str) or not call.name.isidentifier():
+            raise RunStopped("Malformed tool request")
+    return calls
 
 
 def run_agent_loop(
@@ -18,73 +124,98 @@ def run_agent_loop(
     max_batch=8,
     timeout=300,
 ):
-    """One iteration is one batch. Stop the session on an incomplete turn."""
+    """Retries resend the completed batch. They never rerun approved actions."""
     iteration = 0
+    cache = {}
+    failures = {}
+    effects = set()
     try:
         if min(max_iterations, max_calls, max_batch, timeout) <= 0:
-            raise ValueError("Invalid run budget")
-        deadline = monotonic() + timeout
-
-        def check_time():
-            if monotonic() >= deadline:
-                raise TimeoutError("Agent deadline exceeded")
-
+            raise RunStopped("Invalid run budget")
+        end = monotonic() + timeout
         message = user_input
-        remaining = max_calls
         while True:
-            check_time()
-            response = chat.send_message(message)
-            check_time()
-            calls = tuple(response.function_calls or ())
+            response = _retry(lambda message=message: chat.send_message(message), end)
+            _check(end)
+            calls = _calls(response)
             if not calls:
-                if not response.text:
-                    raise ValueError("Model returned no usable response")
+                if not isinstance(response.text, str) or not response.text.strip():
+                    raise RunStopped("Model returned no usable response")
                 yield {
                     "type": "final_answer",
                     "iteration": iteration,
                     "content": redact(response.text),
                 }
                 return
-            if iteration >= max_iterations or len(calls) > min(remaining, max_batch):
-                raise ValueError("Tool budget exhausted")
+            if iteration >= max_iterations or len(calls) > min(max_calls, max_batch):
+                raise RunStopped("Tool budget exhausted")
             iteration += 1
-            remaining -= len(calls)
+            max_calls -= len(calls)
             message = []
-            for call in calls:
-                check_time()
+            for index, call in enumerate(calls):
+                _check(end)
                 name = call.name
-                if not name or not name.isidentifier():
-                    raise ValueError("Invalid tool name")
                 args = {} if call.args is None else call.args
-                info = {"tool": name, "id": call.id}
+                if not isinstance(args, dict):
+                    raise RunStopped("Malformed tool arguments")
+                fn = tools_map.get(name)
+                fingerprint = (name, repr(sorted(args.items())))
+                key = call.id or (iteration, index)
+                info = {"tool": name, "id": call.id or f"{iteration}.{index}"}
                 yield {"type": "tool_call", "iteration": iteration, "data": info.copy()}
-                check_time()
-                try:
-                    fn = tools_map.get(name)
-                    if fn is None:
-                        raise ValueError("Unknown tool")
-                    signature(fn).bind(**args)
-                    result = dispatch(fn, args, deadline)
-                    check_time()
-                    observation = share(name, str(result))
-                    check_time()
-                    outcome = {"result": observation}
-                except (ValueError, TypeError, OSError, RuntimeError) as exc:
-                    if isinstance(exc, TimeoutError):
+                _check(end)
+                if key in cache:
+                    previous, outcome = cache[key]
+                    if previous != fingerprint:
+                        raise RunStopped("Call ID reused with different arguments")
+                    if outcome["status"] != "success":
+                        raise RunStopped("Repeated failure prevented")
+                    info["replayed"] = True
+                else:
+                    if fingerprint in failures or (
+                        not call.id and fingerprint in effects
+                    ):
+                        raise RunStopped(
+                            "Repeated failure or duplicate action prevented"
+                        )
+                    try:
+                        outcome = _execute(fn, name, args, end)
+                    except (Cancelled, KeyboardInterrupt, EOFError):
+                        yield {
+                            "type": "tool_result",
+                            "iteration": iteration,
+                            "data": {**info, "status": "cancelled"},
+                        }
                         raise
-                    outcome = {"error": type(exc).__name__ + ": request failed"}
-                except (Cancelled, KeyboardInterrupt, EOFError):
-                    yield {
-                        "type": "tool_result",
-                        "iteration": iteration,
-                        "data": {**info, "status": "cancelled"},
-                    }
-                    raise
+                    cache[key] = (fingerprint, outcome)
+                    if outcome["status"] != "success":
+                        failures[fingerprint] = (
+                            policy.ROOT / args["path"]
+                            if name == "read_file" and outcome["status"] == "failed"
+                            else None
+                        )
+                    elif outcome["effect"] == "completed" and name in {
+                        "write_file",
+                        "patch_code",
+                    }:
+                        # The file has changed. Only its failed reads can be retried.
+                        changed = policy.ROOT / args["path"]
+                        failures = {
+                            request: path
+                            for request, path in failures.items()
+                            if path != changed
+                        }
+                    if outcome["effect"] != "none":
+                        effects.add(fingerprint)
                 yield {
                     "type": "tool_result",
                     "iteration": iteration,
                     "data": {**info, **outcome},
                 }
+                if outcome["effect"] == "uncertain":
+                    raise RunStopped(
+                        "Action completion uncertain. Inspect the workspace before retrying."
+                    )
                 message.append(
                     types.Part(
                         function_response=types.FunctionResponse(
@@ -99,8 +230,13 @@ def run_agent_loop(
             "content": "Cancelled. Earlier actions may have completed.",
         }
     except Exception as exc:  # noqa: BLE001 - provider boundary
+        reason = (
+            str(exc)
+            if isinstance(exc, RunStopped)
+            else f"{type(exc).__name__}: run stopped"
+        )
         yield {
             "type": "error",
             "iteration": iteration,
-            "content": f"{type(exc).__name__}: run stopped. Check completed actions before retrying.",
+            "content": reason + ". Check completed actions before retrying.",
         }

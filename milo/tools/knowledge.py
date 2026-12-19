@@ -3,48 +3,58 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+from copy import deepcopy
+from functools import lru_cache
 from io import BytesIO
 from time import monotonic
 
-import chromadb
 from google import genai
 from pypdf import PdfReader
 
+from milo import index
 from milo.policy import GENERATED, ROOT, workspace
-from milo.safety import RISK_HIGH, Action, approve, deadline, redact, tool
+from milo.safety import RISK_HIGH, Action, Failure, approve, deadline, redact, tool
 
-_DB_PATH = ROOT / ".milo_brain"
-_COLLECTION_NAME = "milo_second_brain"
 _EMBED_MODEL = "gemini-embedding-001"
+_CHUNKER = "chars-800-150-v1"
 
 
-def _get_collection():
-    if _DB_PATH.is_symlink() or os.path.isjunction(_DB_PATH):
-        raise ValueError("Linked index")
-    client = chromadb.PersistentClient(
-        path=str(_DB_PATH),
-        settings=chromadb.config.Settings(anonymized_telemetry=False),
-    )
-    return client.get_or_create_collection(name=_COLLECTION_NAME)
+@lru_cache(maxsize=1)
+def _client():
+    return genai.Client(http_options={"timeout": 30000})
 
 
-def _embed_texts(texts: list[str]) -> list[list[float]]:
-    client = genai.Client(http_options={"timeout": 30000})
-    embeddings = []
-    for text in texts:
+def _embed_texts(texts):
+    vectors = []
+    for start in range(0, len(texts), 32):
         if monotonic() >= deadline.get():
             raise TimeoutError
-        response = client.models.embed_content(
-            model=_EMBED_MODEL,
-            contents=text,
-        )
-        embeddings.append(response.embeddings[0].values)
-    return embeddings
+        batch = texts[start : start + 32]
+        response = _client().models.embed_content(model=_EMBED_MODEL, contents=batch)
+        if len(response.embeddings or []) != len(batch):
+            raise ValueError("Embedding count mismatch")
+        vectors.extend(e.values for e in response.embeddings)
+    return vectors
+
+
+def _vectors(texts, state):
+    vectors = _embed_texts(texts)
+    if not vectors or len(vectors) != len(texts):
+        raise ValueError("Invalid vector count")
+    size = state["dimensions"] or len(vectors[0])
+    if any(
+        len(v) != size or not any(v) or not all(map(math.isfinite, v)) for v in vectors
+    ):
+        raise ValueError("Invalid vectors or incompatible dimensions")
+    return vectors
 
 
 def _chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> list[str]:
     """Split text into overlapping chunks to preserve context across boundaries."""
+    if not 0 <= overlap < chunk_size:
+        raise ValueError("Invalid chunk geometry")
     chunks = []
     start = 0
     text_len = len(text)
@@ -63,7 +73,9 @@ def _extract_text(path, data):
     if path.suffix.lower() == ".pdf":
         reader = PdfReader(BytesIO(data))
         return "\n".join(page.extract_text() or "" for page in reader.pages)
-    return data.decode("utf-8", errors="replace")
+    if b"\0" in data:
+        raise ValueError("Binary input")
+    return data.decode("utf-8-sig")
 
 
 _EXTENSIONS = {".md", ".txt", ".pdf", ".py", ".js", ".json"}
@@ -80,7 +92,11 @@ def _files(target):
             raise ValueError("Unsupported file")
         yield target
         return
-    for root, dirs, files in os.walk(target):
+
+    def abort(error):
+        raise error
+
+    for root, dirs, files in os.walk(target, onerror=abort):
         for folder in dirs.copy():
             if folder.startswith(".") or folder.lower() in GENERATED:
                 dirs.remove(folder)
@@ -94,113 +110,188 @@ def _files(target):
                 yield workspace(os.path.join(root, name))
 
 
-@tool(risk=RISK_HIGH, prepared=True)
-def ingest_documents(target_path: str) -> str:
-    """Index workspace documents locally after approval for Gemini embeddings."""
-    target = workspace(target_path)
+def _compatible(state):
+    return state["model"] == _EMBED_MODEL and state["chunker"] == _CHUNKER
+
+
+def _scan(target):
     manifest = {}
     size = 0
     for path in _files(target):
         size += path.stat().st_size
         if size > 5_000_000 or len(manifest) >= 100:
             raise ValueError("Select fewer files")
-        manifest[path] = hashlib.sha256(path.read_bytes()).digest()
-    if not manifest:
-        return "No supported files"
-    listing = "\n".join(str(path.relative_to(ROOT)) for path in manifest)
+        manifest[path.relative_to(ROOT).as_posix()] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    return manifest, size
+
+
+@tool(risk=RISK_HIGH, prepared=True)
+def ingest_documents(target_path: str, mode: str = "update") -> str:
+    """Index workspace text. Use sync for a directory, remove for a source or folder, rebuild for the entire workspace."""
+    if mode not in {"update", "sync", "remove", "rebuild"}:
+        raise ValueError("Invalid index operation")
+    target = workspace(target_path)
+    if (mode == "rebuild" and target != ROOT) or (
+        mode == "sync" and not target.is_dir()
+    ):
+        raise ValueError("Invalid scope")
+    if mode != "remove" and not target.exists():
+        raise FileNotFoundError
+    previous = index.load(ROOT)
+    if previous and not _compatible(previous) and mode not in {"rebuild", "remove"}:
+        return Failure("Index incompatible. Request an approved workspace rebuild.")
+    old = previous["sources"] if previous else {}
+    scope = target.relative_to(ROOT).as_posix()
+    manifest, size = ({}, 0) if mode == "remove" else _scan(target)
+    removed = sorted(
+        name
+        for name in old
+        if mode != "update"
+        and name not in manifest
+        and (scope == "." or name == scope or name.startswith(scope + "/"))
+    )
+    changed = {
+        name: digest
+        for name, digest in manifest.items()
+        if mode == "rebuild" or old.get(name, {}).get("digest") != digest
+    }
+    if not removed and not changed and mode != "rebuild":
+        return "No index changes required."
+    preview = (
+        f"{mode} index in {index.directory(ROOT)}. Scanned {size} bytes.\n"
+        f"Send up to {len(changed)} files to Gemini embeddings (empty files retire prior text):\n"
+        + "\n".join(sorted(changed))
+        + "\nRemove indexed sources:\n"
+        + "\n".join(removed)
+    )
     return Action(
-        f"Send text from {len(manifest)} files ({size} bytes) to Gemini "
-        f"for embedding and store in {_DB_PATH}?\n{listing}",
-        lambda: _index(manifest),
+        preview, lambda: _index(target, mode, previous, manifest, changed, removed)
     )
 
 
-def _index(manifest):
-    collection = _get_collection()
-    total_chunks = 0
-    indexed_files = 0
-
-    for file_path, expected in manifest.items():
-        data = workspace(file_path).read_bytes()
-        if hashlib.sha256(data).digest() != expected:
-            raise ValueError("Source changed")
-        raw_text = redact(_extract_text(file_path, data))
-        if len(raw_text) > 1_000_000:
-            raise ValueError("Document too large")
-        chunks = _chunk_text(raw_text)
-        if not chunks:
-            continue
-
-        embeddings = _embed_texts(chunks)
-        abs_path = os.path.abspath(file_path)
-        ids = [
-            hashlib.sha256(f"{abs_path}:{i}".encode()).hexdigest()[:16]
-            for i in range(len(chunks))
-        ]
-        metadatas = [{"source": abs_path, "chunk": i} for i in range(len(chunks))]
-
-        collection.upsert(
-            ids=ids,
-            documents=chunks,
-            embeddings=embeddings,
-            metadatas=metadatas,
+def _index(target, mode, previous, manifest, changed, removed):
+    with index.writer(ROOT):
+        if (
+            index.load(ROOT) != previous
+            or mode != "remove"
+            and _scan(target)[0] != manifest
+        ):
+            raise ValueError("Index or files changed after preview")
+        fresh = not previous or mode == "rebuild"
+        state = (
+            index.fresh(ROOT, _EMBED_MODEL, _CHUNKER) if fresh else deepcopy(previous)
         )
-        total_chunks += len(chunks)
-        indexed_files += 1
-
-    return f"Indexed {total_chunks} semantic chunks across {indexed_files} file(s) into Second Brain."
+        store = index.collection(ROOT, state, create=fresh)
+        reports = []
+        failed = False
+        for name, digest in changed.items():
+            if monotonic() >= deadline.get():
+                raise TimeoutError
+            try:
+                path = workspace(name)
+                data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("Source changed")
+                raw = redact(_extract_text(path, data))
+                if (
+                    len(raw) > 1_000_000
+                    or path.suffix.lower() == ".pdf"
+                    and not raw.strip()
+                ):
+                    raise ValueError("Oversized or unreadable document")
+                chunks = _chunk_text(raw)
+                if not chunks:
+                    state["sources"].pop(name, None)
+                    reports.append(f"{name} empty, excluded")
+                    continue
+                vectors = _vectors(chunks, state)
+                index.stage(store, state, name, chunks, vectors, digest)
+                state["dimensions"] = len(vectors[0])
+                reports.append(f"{name} indexed {len(chunks)} chunks")
+            except TimeoutError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - retain the previous source on extraction or provider failures
+                failed = True
+                reports.append(f"{name} failed ({type(exc).__name__})")
+        if failed and mode == "rebuild":
+            index.client(ROOT).delete_collection(state["collection"])
+            return Failure(
+                "Rebuild discarded. Previous index retained.\n" + "\n".join(reports)
+            )
+        for name in removed:
+            state["sources"].pop(name, None)
+            reports.append(f"{name} removed")
+        index.publish(ROOT, state)
+        try:
+            index.retire(ROOT, previous, state, store)
+        except Exception:  # noqa: BLE001 - publication already succeeded
+            failed = True
+            reports.append("Index updated but inactive vector cleanup failed.")
+        report = "\n".join(reports) or "Empty index."
+        return Failure(report) if failed else report
 
 
 @tool()
 def query_knowledge_base(query: str, top_k: int = 4) -> str:
-    """Semantically search Milo's Second Brain for notes, code, or documentation matching a concept.
-
-    Args:
-        query: The natural language question or concept to search for.
-        top_k: Number of most relevant text chunks to retrieve. Defaults to 4.
-    """
-    collection = _get_collection()
-    if collection.count() == 0:
-        return "Second Brain is currently empty. Use ingest_documents first to index some files."
-
-    query = redact(query)[:1024]
-    top_k = min(10, max(1, top_k))
+    """Retrieve relevant passages with workspace-relative source and chunk citations."""
+    state = index.load(ROOT)
+    if not state and (index.directory(ROOT) / "chroma.sqlite3").exists():
+        return Failure(
+            "No active index. Earlier data remains on disk. Re-ingest selected source files to query them."
+        )
+    if not state or not state["sources"]:
+        return "Second Brain is empty. Ingest documents first."
+    if not _compatible(state):
+        return Failure("Incompatible index. Rebuild first.")
+    query = redact(query.strip())[:1024]
+    if not query or not 1 <= top_k <= 10:
+        raise ValueError("Invalid query")
     approve(f"Send query to Gemini embeddings? {query!r}")
-    query_embedding = _embed_texts([query])[0]
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=min(top_k, collection.count()),
+    vector = _vectors([query], state)
+    live = [record["generation"] for record in state["sources"].values()]
+    results = index.collection(ROOT, state).query(
+        query_embeddings=vector,
+        where={"generation": {"$in": live}},
+        n_results=min(top_k * 3, sum(r["count"] for r in state["sources"].values())),
     )
-
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
-
-    if not documents:
-        return f"No relevant context found for: '{query}'"
-
-    formatted = []
-    for doc, meta in zip(documents, metadatas):
-        os.path.basename(meta.get("source", "unknown"))
-        formatted.append(f"\n{doc}")
-
-    return "\n\n---\n\n".join(formatted)
+    passages = []
+    seen = set()
+    positions = set()
+    for text, meta, distance in zip(
+        results["documents"][0],
+        results["metadatas"][0],
+        results["distances"][0],
+        strict=True,
+    ):
+        pos = (meta["source"], meta["chunk"])
+        if (
+            distance > 0.45
+            or text in seen
+            or any((pos[0], pos[1] + i) in positions for i in (-1, 0, 1))
+        ):
+            continue
+        positions.add(pos)
+        seen.add(text)
+        passages.append(f"[{pos[0]} | chunk {pos[1]}]\n{text}")
+        if len(passages) == top_k:
+            break
+    return "\n\n".join(passages)[:8000] or "No sufficiently relevant context found."
 
 
 @tool()
-def list_knowledge_sources() -> str:
-    """List all unique files currently indexed inside Milo's Second Brain."""
-    collection = _get_collection()
-    count = collection.count()
-    if count == 0:
-        return "Second Brain is empty (0 chunks indexed)."
-
-    data = collection.get(include=["metadatas"])
-    sources = sorted(
-        {
-            meta["source"]
-            for meta in data.get("metadatas", [])
-            if meta and "source" in meta
-        }
+def list_knowledge_sources(page: int = 1) -> str:
+    """Show one page of 25 indexed workspace sources and chunk counts."""
+    if page < 1:
+        raise ValueError("Invalid page")
+    state = index.load(ROOT)
+    if not state:
+        if (index.directory(ROOT) / "chroma.sqlite3").exists():
+            return "Legacy or inactive index found. Use approved ingestion to build a current index."
+        return "Second Brain is empty."
+    sources = state["sources"]
+    names = sorted(sources)[(page - 1) * 25 : page * 25]
+    return f"{len(sources)} sources, page {page}\n" + "\n".join(
+        f"{n} ({sources[n]['count']} chunks)" for n in names
     )
-    source_list = "\n".join(f"- {src}" for src in sources)
-    return f"Total indexed chunks: {count}\nIndexed sources:\n{source_list}"

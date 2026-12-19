@@ -14,6 +14,21 @@ deadline = ContextVar("deadline", default=float("inf"))
 approver = ContextVar("approver", default=None)
 
 
+effect = ContextVar("effect", default="none")
+
+
+class Failure(str):
+    """A displayable negative result that retains the existing string interface."""
+
+
+def _perform(preview, operation):
+    approve(preview)
+    effect.set("uncertain")
+    result = operation()
+    effect.set("completed")
+    return result
+
+
 class Cancelled(Exception):
     pass
 
@@ -70,11 +85,13 @@ def tool(*, risk=RISK_LOW, prepared=False):
             if prepared:
                 plan = fn(*args, **kwargs)
                 if isinstance(plan, Action):
-                    approve(plan.preview)
-                    return plan.perform()
+                    return _perform(plan.preview, plan.perform)
                 return plan
             if risk == RISK_HIGH:
-                approve(f"Run {fn.__name__} with {args!r} {kwargs!r}")
+                return _perform(
+                    f"Run {fn.__name__} with {args!r} {kwargs!r}",
+                    lambda: fn(*args, **kwargs),
+                )
             return fn(*args, **kwargs)
 
         guarded._milo_tool = True

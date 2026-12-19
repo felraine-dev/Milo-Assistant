@@ -169,7 +169,9 @@ def test_ingestion_scope(tmp_path, monkeypatch):
     (tmp_path / "venv" / "ignored.py").write_text("ignored")
     (tmp_path / ".env").write_text("secret")
     collection = Mock()
-    monkeypatch.setattr(knowledge, "_get_collection", lambda: collection)
+    monkeypatch.setattr(
+        knowledge.index, "collection", lambda *args, **kwargs: collection
+    )
     embed = Mock(return_value=[[1.0]])
     monkeypatch.setattr(knowledge, "_embed_texts", embed)
     previews = []
@@ -183,6 +185,7 @@ def test_ingestion_scope(tmp_path, monkeypatch):
         source.write_text("different")
         return True
 
+    source.write_text("new content")
     safety.approver.set(mutate)
     with pytest.raises(ValueError):
         knowledge.ingest_documents("notes.md")

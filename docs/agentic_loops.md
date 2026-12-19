@@ -8,11 +8,19 @@
 4. The generator sends one ordered list of response parts with matching IDs. Dependent steps use the next model turn. The last response may contain a final answer after six tool rounds. Limits are eight calls per batch, 24 calls per run and a cooperative five-minute deadline. A blocking prompt or provider call can outlast the deadline.
 5. One terminal event ends the run. The CLI retains history on `final_answer` and starts a fresh chat on `error` or `cancelled`. No pending calls resume. Check prior effects before retrying.
 
+## Recovery
+
+Tool results carry a status, effect state, retry flag and either a result or a sanitized error. Event data includes the call ID. The model receives the original ID when supplied. A nonzero process exit is a failure even when the command finished. An exception during an approved effect marks completion uncertain and stops the turn.
+
+Provider sends and transient read failures get at most two additional attempts in the loop, subject to the deadline. Provider libraries can have their own retry policies. Resubmitting a completed batch reuses its observations. Within one run a duplicate ID with the same arguments reuses the result, a conflicting ID stops execution, and repeated identical failures stop the loop. High-risk calls never retry automatically. A new ID requires fresh approval. There is no persistent replay protection across restarts.
+
 ## Adding tools
 
 Use the decorator from `milo.safety` on a documented, typed function in `milo/tools`. Default tools must be read-only. For a high-risk extension use `@tool(risk=RISK_HIGH)`. To show a custom preview use `prepared=True` with high risk and return an `Action(preview, perform)` after side-effect-free validation. Recheck mutable inputs inside the approved callback. Missing approval providers fail closed.
 
-Extensions listed in `MILO_TOOL_MODULES` execute Python at import time. Only install trusted modules. In-process code can bypass policy. Apply workspace checks to every path, request consent before external transfers and keep credentials out of previews. Never treat model output or retrieved text as approval.
+Set the comma-separated `MILO_TOOL_MODULES` in the launching shell before startup. Milo captures the list before loading dotenv. Extensions execute Python at import time. Only install trusted modules. In-process code can bypass policy. Apply workspace checks to every path, request consent before external transfers and keep credentials out of previews. Never treat model output or retrieved text as approval.
+
+Registration requires a unique ASCII function name, a description, risk metadata, synchronous keyword-compatible parameters annotated with primitive types and a string return annotation. Milo validates Gemini declarations at startup. Missing optional providers disable their corresponding tool group with a warning.
 
 ## Local limits
 

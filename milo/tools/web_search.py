@@ -1,7 +1,7 @@
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 
-from milo.safety import RISK_LOW, approve, redact, tool
+from milo.safety import RISK_LOW, Failure, approve, redact, tool
 
 
 @tool(risk=RISK_LOW)
@@ -17,7 +17,7 @@ def web_search(query: str, max_results: int = 5) -> str:
             )
 
         if not results:
-            return f"No web results found for query: '{query}'. The search engine may be temporarily rate-limiting requests."
+            return "No matching search results."
 
         formatted = []
         for idx, r in enumerate(results, 1):
@@ -28,5 +28,7 @@ def web_search(query: str, max_results: int = 5) -> str:
 
         return "\n\n".join(formatted)
 
-    except DDGSException:
-        return f"Web search temporarily unavailable or rate-limited by provider for query: '{query}'."
+    except (DDGSException, TimeoutError, ConnectionError):
+        return Failure(
+            "DuckDuckGo unavailable or returned no usable response. No results verified."
+        )

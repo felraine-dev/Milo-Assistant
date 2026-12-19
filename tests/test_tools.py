@@ -43,5 +43,5 @@ def test_linter_execution():
 
 
 def test_inventory():
-    assert len(discovered_tools) == 19
+    assert len(discovered_tools) == 20
     assert sum(fn._milo_risk == RISK_HIGH for fn in discovered_tools) == 8
