@@ -21,6 +21,26 @@ Set `GEMINI_API_KEY` in your environment or a private local `.env` before starti
 - Output redaction is best effort. Read previews carefully. Git inspection prompts because repository configuration can invoke helpers. Tests and development servers can run arbitrary project code with your user privileges and can read local files independently of Milo. Workspace checks and a reduced child environment do not sandbox project code.
 - Ctrl+C during a run cancels it. Use `/stop` at the next CLI prompt to stop servers started by this session. Exiting also requests cleanup. A started PID does not prove the server is healthy.
 
+## Conversation memory
+
+Milo starts in a temporary chat. Type `/help` for local commands. To try persistence, enter `/new Aurora`, approve local saving, and ask a question. Restart Milo in the same workspace, run `/chats`, then use `/resume 1` with the ID shown. Check the context preview before approving its use in future Gemini requests.
+
+| Command | What it does |
+| --- | --- |
+| `/new` | Switch to an empty temporary chat. Unsaved turns are discarded. |
+| `/new TITLE` | Start a saved chat. Only future completed turns are saved. |
+| `/chats`, `/resume ID` | List or continue a saved chat. |
+| `/history 1` | Inspect five saved turns, newest first. Increase the page number for older turns. |
+| `/context` | Inspect the rolling summary and recent messages. |
+| `/tokens` | See Gemini-reported usage for the last run and completed turns in the active chat. |
+| `/remember My preferred editor is VS Code` | Save a short note shared across chats in this workspace. |
+| `/memories`, `/forget ID` | List or delete notes. |
+| `/delete ID` | Delete a saved chat, including its summary and turns. |
+
+Saved chats and notes are **plaintext** in `.milo_memory/history.sqlite3` under the workspace. Keep that directory private. Redaction is best effort. Do not enter secrets. No raw tool transcripts are saved, but answers can contain details from approved results or notes. Forgetting a note does not remove references in chat history. Delete those chats separately if needed. Deletion does not recall data already shared with a provider.
+
+Temporary chats can still use workspace notes. Milo previews matching notes before sharing them with Gemini. Declining stops that request. Local commands never call Gemini.
+
 ## Working with the knowledge base
 
 Milo now tracks active sources in `.milo_brain/active.json` per workspace. An older Chroma collection is preserved on disk and excluded from new queries. To use older notes, ask Milo to ingest the original files again. This sends their text for embedding after approval and can incur API charges. Keep the old directory if you no longer have the originals.

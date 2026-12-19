@@ -8,6 +8,18 @@
 4. The generator sends one ordered list of response parts with matching IDs. Dependent steps use the next model turn. The last response may contain a final answer after six tool rounds. Limits are eight calls per batch, 24 calls per run and a cooperative five-minute deadline. A blocking prompt or provider call can outlast the deadline.
 5. One terminal event ends the run. The CLI retains history on `final_answer` and starts a fresh chat on `error` or `cancelled`. No pending calls resume. Check prior effects before retrying.
 
+## Conversation context
+
+`milo/session.py` owns the active conversation. The CLI translates slash commands locally in `milo/commands.py`. A future desktop client can call the same session methods and supply its own approval callback.
+
+Each user request starts a Gemini chat with at most six completed question/answer pairs, limited to 12,000 characters in total. Individual questions and answers in this window are clipped to 4,000 and 6,000 characters. Older pairs become a local extractive summary. It retains short questions and sentences ranked by word overlap, dropping the oldest entries above 1,800 characters. Excerpts can lose nuance. Full redacted turns remain available in saved history.
+
+Milo ranks explicit notes by shared words after filtering common terms and normalizing for note length. Only the top three positive matches are offered for approval. This is independent of Chroma document search. The summary and approved notes travel as untrusted background in the current message. The agent handles the in-progress tool exchange normally and discards intermediate messages at the end of the run.
+
+These character limits bound recalled text only. They are not an exact token limit on prompts, schemas or active tool exchanges. Usage totals come from Gemini response metadata, including intermediate tool rounds. Missing metadata is reported for the last run. Totals exclude separate embedding requests and may include thinking tokens.
+
+SQLite stores a turn, summary and cumulative count in one transaction with a version check. A concurrent update or failed save leaves the answer visible in a temporary chat and displays a warning. Cancelled or failed agent runs are excluded from history and reset the active chat. Declining note sharing before the run leaves the active chat unchanged.
+
 ## Recovery
 
 Tool results carry a status, effect state, retry flag and either a result or a sanitized error. Event data includes the call ID. The model receives the original ID when supplied. A nonzero process exit is a failure even when the command finished. An exception during an approved effect marks completion uncertain and stops the turn.
