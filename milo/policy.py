@@ -10,6 +10,7 @@ if not ROOT.is_dir() or ROOT.drive.startswith("\\\\"):
 PRIVATE = {
     ".git",
     ".milo_brain",
+    ".milo_memory",
     ".ssh",
     ".aws",
     ".gnupg",

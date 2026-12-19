@@ -11,6 +11,7 @@ __pycache__/
 .vscode/
 
 .milo_brain/
+.milo_memory/
 notes/
 .ruff_cache/
 .pytest_cache/
