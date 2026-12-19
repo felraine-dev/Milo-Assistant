@@ -8,6 +8,16 @@
 4. The generator sends one ordered list of response parts with matching IDs. Dependent steps use the next model turn. The last response may contain a final answer after six tool rounds. Limits are eight calls per batch, 24 calls per run and a cooperative five-minute deadline. A blocking prompt or provider call can outlast the deadline.
 5. One terminal event ends the run. The CLI retains history on `final_answer` and starts a fresh chat on `error` or `cancelled`. No pending calls resume. Check prior effects before retrying.
 
+## Reviewed execution
+
+`Session.run(question, planned=True)` requests structured JSON from a separate Gemini call with no executable tools. Pydantic checks step count, fields and length. Milo rejects unknown tools, empty plans and invalid previews. A `plan` event tells clients what the user will review. Approval uses the same injectable approval provider as other actions.
+
+The execution loop checks each batch before dispatch. A reviewed sequence permits one call per model reply, matching the next tool. A failed call leaves that step pending so the model can correct its arguments within the existing six-round budget. A replay never advances the sequence. An extra call, out-of-order request or early final answer stops execution. The tool name is enforced, while the natural-language goal is descriptive. The normal workspace, action and sharing checks remain in force.
+
+The planner response contributes to last-run usage even if review is declined. Only completed turns enter saved history. The planner has its own provider timeout and the agent deadline starts when execution begins. Update `PROMPT_VERSION` in `main.py` and `PLANNER_VERSION` in `milo/planning.py` when changing the respective instructions.
+
+The evaluation harness compares the same two dependent lookups with and without review. Success requires both tool results in order and the exact expected final answer. The decline case must stop before any call. Only the offline suite deliberately injects bad arguments to test correction. Retrieval checks reuse the production ranking and distance cutoff for three labeled documents and an unrelated question.
+
 ## Conversation context
 
 `milo/session.py` owns the active conversation. The CLI translates slash commands locally in `milo/commands.py`. A future desktop client can call the same session methods and supply its own approval callback.

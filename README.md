@@ -39,7 +39,36 @@ Milo starts in a temporary chat. Type `/help` for local commands. To try persist
 
 Saved chats and notes are **plaintext** in `.milo_memory/history.sqlite3` under the workspace. Keep that directory private. Redaction is best effort. Do not enter secrets. No raw tool transcripts are saved, but answers can contain details from approved results or notes. Forgetting a note does not remove references in chat history. Delete those chats separately if needed. Deletion does not recall data already shared with a provider.
 
-Temporary chats can still use workspace notes. Milo previews matching notes before sharing them with Gemini. Declining stops that request. Local commands never call Gemini.
+Temporary chats can still use workspace notes. Milo previews matching notes before sharing them with Gemini. Declining stops that request. Memory management commands run locally.
+
+## Review a multi-step task
+
+Use ordinary chat for simple requests. For a task that needs multiple tools, try this at the Milo prompt.
+
+```text
+/plan Inspect my workspace, then check disk usage for the workspace. Summarize both results.
+```
+
+1. Gemini receives the task and tool descriptions to draft up to five ordered steps. This extra API call happens before the review prompt. Use a self-contained task because the planner does not receive chat history or saved notes.
+2. Check the goals, tool names and risk labels. Enter `n` to stop before any tool runs. Enter `y` to start the sequence. Review individual actions and outbound sharing separately.
+3. Milo enforces tool order. The model chooses arguments as results arrive. Check actual paths and changes at each approval prompt. Earlier completed actions remain if a later step stops.
+4. Run `/stats` to see the last outcome, elapsed time including approvals, tool results, failures, replays and Gemini usage. Completed steps count successful tool responses. Check the final result against your goal.
+
+## Evaluate Milo
+
+Run these commands from PowerShell in the activated environment.
+
+```powershell
+python evaluate.py
+python -m pytest -q
+ruff check main.py evaluate.py milo tests
+```
+
+The default evaluation uses scripted chat responses, synthetic tools and keyword vectors in an ephemeral Chroma collection. It prints JSON and exits with status 1 if a case fails. It does not read your notes, personal index or project files as test data. Passing these checks demonstrates orchestration and retrieval behavior on fixed inputs. It does not establish real-world model accuracy.
+
+For an optional comparison with Gemini, run `python evaluate.py --live`. This sends the built-in synthetic tasks and documents to Gemini and may incur API charges. Only two synthetic lookup tools are available. To estimate chat costs, add `--rates INPUT OUTPUT` using your USD rates per million tokens. The estimate applies the output rate to all non-prompt tokens and excludes embeddings, caching discounts and any unreported usage.
+
+Compare the direct and planned runs for correctness, latency and token use. The report includes prompt versions, workflow pass rate, retrieval hit rate at rank one and an unrelated-query abstention check. Use repeated runs before drawing conclusions from this small sample.
 
 ## Working with the knowledge base
 

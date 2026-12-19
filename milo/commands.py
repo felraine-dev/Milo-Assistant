@@ -1,4 +1,4 @@
-"""Local CLI commands. No command is forwarded to Gemini."""
+"""Local CLI commands. The CLI routes /plan to the agent separately."""
 
 from milo.safety import approve, redact
 
@@ -9,6 +9,8 @@ HELP = """/new             Start a temporary chat
 /history [PAGE]  Read five saved turns, newest first
 /context         Inspect the active summary and recent messages
 /tokens          Last run and active chat token totals
+/plan TASK       Ask Gemini for a tool sequence and review before execution
+/stats           Last run outcome, timing, tool results and usage
 /remember TEXT   Save a workspace note
 /memories        List workspace notes
 /forget ID       Delete one note
@@ -54,6 +56,8 @@ def command(session, line):
         return f"Chat {ctx.chat_id or 'temporary'}, {ctx.version} completed turns\nSummary and recent messages\n{ctx.preview()}"
     if name == "/tokens":
         return f"Last run: {session.usage}\nActive chat: {ctx.total} reported tokens across completed turns."
+    if name == "/stats":
+        return f"{session.stats.report()}\n{session.usage}"
     if name == "/remember" and arg:
         approve(f"Save this note locally in plaintext?\n{redact(arg)}")
         return f"Saved note #{store.remember(arg)}."
