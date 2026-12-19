@@ -2,34 +2,17 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-
+from milo.process import git
 from milo.safety import tool
 
 _MAX_DIFF_CHARS = 8000
 
 
 def _run_git(repo_path: str, args: list[str]) -> tuple[bool, str]:
-    if not os.path.isdir(repo_path):
-        return False, f"Directory not found: {repo_path}"
-    try:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-            shell=False,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        return False, f"Git error: {detail}"
-    except FileNotFoundError:
-        return False, "Git executable not found."
-    return True, result.stdout.strip()
+    code, text = git(repo_path, args)
+    if code:
+        return False, f"Git error: {text.strip()}"
+    return True, text if "-z" in args else text.strip()
 
 
 def _truncate(text: str) -> str:
@@ -176,8 +159,7 @@ def summarize_git_diff(repo_path: str = ".", staged: bool = False) -> str:
     if not ok:
         return patch
     header = (
-        f"{which.capitalize()} diff: {file_count} files, "
-        f"+{insertions} / -{deletions}"
+        f"{which.capitalize()} diff: {file_count} files, +{insertions} / -{deletions}"
     )
     return f"{header}\n\n{stat}\n\nPatch:\n{_truncate(patch or '(no patch text)')}"
 
@@ -201,7 +183,9 @@ def draft_conventional_commit(repo_path: str = ".") -> str:
     paths = [_new_path(path) for _, path in files]
     commit_type = _commit_type(files)
     scope = _scope(paths)
-    all_added = all(status[0] in {"A", "?"} or status[1] in {"A", "?"} for status, _ in files)
+    all_added = all(
+        status[0] in {"A", "?"} or status[1] in {"A", "?"} for status, _ in files
+    )
     verb = "add" if all_added else "update"
     if len(paths) == 1:
         summary = f"{verb} {paths[0].split('/')[-1]}"

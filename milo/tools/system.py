@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import psutil
 
+from milo.policy import workspace
 from milo.safety import tool
 
 _DEV_STEMS = {
@@ -60,12 +61,12 @@ def get_disk_usage(path: str = ".") -> str:
         path: Filesystem path whose volume should be checked. Defaults to the current directory.
     """
     try:
-        usage = psutil.disk_usage(path)
+        usage = psutil.disk_usage(workspace(path))
     except OSError as exc:
         return f"Disk error: {exc}"
 
     def gb(num_bytes: int) -> str:
-        return f"{num_bytes / (1024 ** 3):.1f} GB"
+        return f"{num_bytes / (1024**3):.1f} GB"
 
     return (
         f"Path: {path} | Used: {gb(usage.used)} | Free: {gb(usage.free)} | "
@@ -104,7 +105,9 @@ def get_dev_processes(limit: int = 15) -> str:
         return "No development-related processes found."
 
     rows.sort(reverse=True)
-    lines = [f"Development processes: {len(rows)} found. Showing {min(capped, len(rows))}."]
+    lines = [
+        f"Development processes: {len(rows)} found. Showing {min(capped, len(rows))}."
+    ]
     for rss, pid, name, status in rows[:capped]:
-        lines.append(f"PID {pid} | {name} | {status} | {rss / (1024 ** 2):.0f} MB")
+        lines.append(f"PID {pid} | {name} | {status} | {rss / (1024**2):.0f} MB")
     return "\n".join(lines)
