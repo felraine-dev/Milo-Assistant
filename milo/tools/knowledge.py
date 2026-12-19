@@ -250,8 +250,13 @@ def query_knowledge_base(query: str, top_k: int = 4) -> str:
         raise ValueError("Invalid query")
     approve(f"Send query to Gemini embeddings? {query!r}")
     vector = _vectors([query], state)
+    return retrieve(index.collection(ROOT, state), state, vector, top_k)
+
+
+def retrieve(store, state, vector, top_k):
+    """Use the same ranking and abstention rules for real and evaluation indexes."""
     live = [record["generation"] for record in state["sources"].values()]
-    results = index.collection(ROOT, state).query(
+    results = store.query(
         query_embeddings=vector,
         where={"generation": {"$in": live}},
         n_results=min(top_k * 3, sum(r["count"] for r in state["sources"].values())),

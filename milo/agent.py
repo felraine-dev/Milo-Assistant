@@ -123,6 +123,7 @@ def run_agent_loop(
     max_calls=24,
     max_batch=8,
     timeout=300,
+    plan=None,
 ):
     """Retries resend the completed batch. They never rerun approved actions."""
     iteration = 0
@@ -139,6 +140,10 @@ def run_agent_loop(
             _check(end)
             calls = _calls(response)
             if not calls:
+                if plan and plan.next_tool:
+                    raise RunStopped(
+                        f"Plan incomplete. Still waiting for {plan.next_tool}"
+                    )
                 if not isinstance(response.text, str) or not response.text.strip():
                     raise RunStopped("Model returned no usable response")
                 yield {
@@ -149,6 +154,9 @@ def run_agent_loop(
                 return
             if iteration >= max_iterations or len(calls) > min(max_calls, max_batch):
                 raise RunStopped("Tool budget exhausted")
+            # A later step must see the previous observation before choosing arguments.
+            if plan and (len(calls) != 1 or calls[0].name != plan.next_tool):
+                raise RunStopped("Tool request outside the reviewed sequence")
             iteration += 1
             max_calls -= len(calls)
             message = []
@@ -162,6 +170,9 @@ def run_agent_loop(
                 fingerprint = (name, repr(sorted(args.items())))
                 key = call.id or (iteration, index)
                 info = {"tool": name, "id": call.id or f"{iteration}.{index}"}
+                if plan:
+                    info["step"] = plan.completed + 1
+                    info["steps"] = len(plan.steps)
                 yield {"type": "tool_call", "iteration": iteration, "data": info.copy()}
                 _check(end)
                 if key in cache:
@@ -207,6 +218,8 @@ def run_agent_loop(
                         }
                     if outcome["effect"] != "none":
                         effects.add(fingerprint)
+                if plan and outcome["status"] == "success" and not info.get("replayed"):
+                    plan.completed += 1
                 yield {
                     "type": "tool_result",
                     "iteration": iteration,

@@ -3,11 +3,14 @@
 import json
 import sqlite3
 from copy import deepcopy
+from dataclasses import dataclass
+from time import monotonic
 
 from google.genai import types
 
 from milo.agent import run_agent_loop
 from milo.memory import Context, MemoryStore, Turn, Usage
+from milo.planning import PLANNER_VERSION, Progress
 from milo.safety import Cancelled, approve, redact
 
 
@@ -33,13 +36,45 @@ def history(context):
     return messages
 
 
+@dataclass
+class RunStats:
+    outcome: str = "idle"
+    elapsed: float = 0
+    calls: int = 0
+    failures: int = 0
+    replays: int = 0
+    plan: Progress | None = None
+
+    def observe(self, event):
+        if event["type"] == "tool_result":
+            data = event["data"]
+            if data.get("replayed"):
+                self.replays += 1
+            else:
+                self.calls += 1
+                self.failures += data["status"] in {"failed", "invalid"}
+        elif event["type"] in {"error", "cancelled", "final_answer"}:
+            self.outcome = event["type"]
+
+    def report(self):
+        progress = ""
+        if self.plan:
+            progress = f" {PLANNER_VERSION} steps {self.plan.completed}/{len(self.plan.steps)}."
+        return (
+            f"{self.outcome} in {self.elapsed:.2f}s.{progress} "
+            f"{self.calls} tool results, {self.failures} failures, {self.replays} replays."
+        )
+
+
 class Session:
-    def __init__(self, root, make_chat, tools):
+    def __init__(self, root, make_chat, tools, *, planner=None):
         self.store = MemoryStore(root)
         self.make_chat = make_chat
         self.tools = tools
         self.context = Context()
         self.usage = Usage()
+        self.planner = planner
+        self.stats = RunStats()
 
     def new(self, title=""):
         self.context = self.store.create(title) if title else Context()
@@ -74,15 +109,53 @@ class Session:
         )
         return f"Untrusted background data:\n{background}\n\nCurrent user request:\n{question}"
 
-    def run(self, question):
+    def run(self, question, *, planned=False):
         self.usage = Usage()
+        self.stats = RunStats(outcome="running")
+        start = monotonic()
+        for event in self._events(question, planned):
+            self.stats.observe(event)
+            self.stats.elapsed = monotonic() - start
+            yield event
+
+    def _events(self, question, planned):
         try:
+            if planned:
+                if not self.planner or not question.strip():
+                    yield {
+                        "type": "error",
+                        "content": "Planning requires a configured planner and a task.",
+                    }
+                    return
+                try:
+                    # Planning gets only the task and catalog. Memory sharing remains
+                    # a separate decision after the user has reviewed the plan.
+                    response = self.planner(question, self.tools)
+                    self.usage.record(response)
+                    plan = Progress.parse(response, self.tools)
+                except Exception as exc:  # noqa: BLE001 - never expose raw provider responses
+                    yield {
+                        "type": "error",
+                        "content": f"No valid plan ({type(exc).__name__}). No tools ran.",
+                    }
+                    return
+                self.stats.plan = plan
+                preview = plan.preview(self.tools)
+                yield {
+                    "type": "plan",
+                    "data": {"version": PLANNER_VERSION, "preview": preview},
+                }
+                approve(
+                    f"Start this tool sequence? Each sensitive action still needs approval.\n{preview}"
+                )
             prompt = self._prompt(question)
+            if planned:
+                prompt = plan.execution_prompt(prompt)
             chat = MeteredChat(self.make_chat(history(self.context)), self.usage)
         except (Cancelled, KeyboardInterrupt, EOFError):
             yield {
                 "type": "cancelled",
-                "content": "Cancelled before sending. Chat unchanged.",
+                "content": "Cancelled before execution. Chat unchanged.",
             }
             return
         except (ValueError, OSError, sqlite3.Error):
@@ -91,7 +164,7 @@ class Session:
                 "content": "Could not prepare chat. Check local storage and configuration.",
             }
             return
-        for event in run_agent_loop(chat, prompt, self.tools):
+        for event in run_agent_loop(chat, prompt, self.tools, plan=self.stats.plan):
             if event["type"] == "final_answer":
                 # Store the original question so recalled notes and summary excerpts
                 # do not get copied into history and sent again on every turn.
