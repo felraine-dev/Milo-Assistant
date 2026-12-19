@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from milo.process import git
-from milo.safety import tool
+from milo.safety import Failure, tool
 
 _MAX_DIFF_CHARS = 8000
 
@@ -11,7 +11,7 @@ _MAX_DIFF_CHARS = 8000
 def _run_git(repo_path: str, args: list[str]) -> tuple[bool, str]:
     code, text = git(repo_path, args)
     if code:
-        return False, f"Git error: {text.strip()}"
+        return False, Failure(f"Git error: {text.strip()}")
     return True, text if "-z" in args else text.strip()
 
 

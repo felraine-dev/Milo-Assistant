@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from milo.policy import ROOT, workspace
-from milo.safety import Action, approve, deadline
+from milo.safety import Action, Failure, approve, deadline
 
 _owned = {}
 _GIT = {
@@ -221,7 +221,8 @@ def command(kind, args, cwd=".", detail=""):
         if launch:
             return result
         code, text = result
-        return f"Exit Code: {code}\n{text}"
+        report = f"Exit Code: {code}\n{text}"
+        return Failure(report) if code else report
 
     return Action(
         f"{detail}\nDirectory: {cwd}\nRun {argv!r}\n"

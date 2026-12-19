@@ -16,15 +16,43 @@ def _snapshot(path):
     return path.read_bytes()
 
 
+def _decode(data):
+    if b"\0" in data:
+        raise ValueError("Binary file")
+    return data.decode("utf-8-sig")
+
+
+@tool()
+def read_file(path: str, start_line: int = 1) -> str:
+    """Read up to 6000 characters from a small UTF-8 file, starting at a one-based line."""
+    data = _snapshot(workspace(path))
+    if data is None:
+        raise FileNotFoundError
+    lines = _decode(data).splitlines(True)
+    if not 1 <= start_line <= max(1, len(lines)):
+        raise ValueError("Line out of range")
+    text = "".join(lines[start_line - 1 :])
+    return text[:6000] + ("\n[truncated]" if len(text) > 6000 else "")
+
+
 def _edit(path, content, target=None):
     dest = workspace(path)
     original = _snapshot(dest)
-    old = (original or b"").decode("utf-8")
+    old = _decode(original or b"")
+    bom = (original or b"").startswith(b"\xef\xbb\xbf")
+    if old.count("\r\n") and old.count("\n") == old.count("\r\n"):
+        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+        if target is not None:
+            target = target.replace("\r\n", "\n").replace("\n", "\r\n")
     if target is not None:
-        if not target or old.count(target) != 1:
+        if not target or target not in old or old.find(target) != old.rfind(target):
             raise ValueError("Expected one matching block")
         content = old.replace(target, content, 1)
-    data = content.encode("utf-8")
+        if not old.endswith("\n") and content.endswith("\n"):
+            content = content.removesuffix("\n").removesuffix("\r")
+        if old.endswith("\n") and not content.endswith("\n"):
+            content += "\r\n" if old.endswith("\r\n") else "\n"
+    data = content.encode("utf-8-sig" if bom else "utf-8")
     if len(data) > 128 * 1024 or b"\0" in data:
         raise ValueError("Expected small text file")
     if original == data:

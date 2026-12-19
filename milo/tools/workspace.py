@@ -9,7 +9,7 @@ import sys
 
 from milo.policy import workspace
 from milo.process import command as prepare_command
-from milo.safety import RISK_HIGH, tool
+from milo.safety import RISK_HIGH, Failure, tool
 
 _PYTHON_MARKERS = ("pyproject.toml", "requirements.txt", "setup.py", "Pipfile")
 
@@ -47,7 +47,7 @@ def _package_scripts(path: str) -> tuple[dict[str, str] | None, str | None]:
     try:
         with open(package_path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return None, f"Could not read package.json: {exc}"
     if not isinstance(data, dict):
         return None, "Invalid package.json object"
@@ -151,7 +151,7 @@ def inspect_workspace(path: str = ".") -> str:
     """
     resolved = _directory(path)
     if resolved is None:
-        return f"Directory not found: {path}"
+        return Failure(f"Directory not found: {path}")
     report = _report(resolved)
     _, _, launch_note = _launcher(resolved, "auto")
     return f"{report}\nLauncher: {launch_note}"
@@ -169,7 +169,7 @@ def prepare_workspace(path: str = ".") -> str:
     """
     resolved = _directory(path)
     if resolved is None:
-        return f"Directory not found: {path}"
+        return Failure(f"Directory not found: {path}")
     report = _report(resolved)
     if not _is_python_project(resolved):
         return f"{report}\n\nNo Python project markers found. No changes made."
@@ -201,10 +201,10 @@ def launch_workspace(path: str = ".", target: str = "auto") -> str:
     """
     resolved = _directory(path)
     if resolved is None:
-        return f"Directory not found: {path}"
+        return Failure(f"Directory not found: {path}")
     command, detail, unavailable = _launcher(resolved, target)
     if command is None:
-        return unavailable
+        return Failure(unavailable)
     return (
         prepare_command("npm", command[1:], resolved, detail)
         if command[0] == "npm"

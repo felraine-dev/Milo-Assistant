@@ -5,7 +5,7 @@ from __future__ import annotations
 import psutil
 
 from milo.policy import workspace
-from milo.safety import tool
+from milo.safety import Failure, tool
 
 _DEV_STEMS = {
     "python",
@@ -41,9 +41,12 @@ def get_system_health() -> str:
     try:
         cpu = psutil.cpu_percent(interval=1)
         ram = psutil.virtual_memory().percent
-        battery = psutil.sensors_battery()
-    except psutil.Error as exc:
-        return f"System health error: {exc}"
+        try:
+            battery = psutil.sensors_battery()
+        except (AttributeError, NotImplementedError, OSError, psutil.Error):
+            battery = None
+    except (OSError, psutil.Error) as exc:
+        return Failure(f"System health error: {exc}")
 
     if battery is None:
         battery_text = "N/A"
@@ -61,9 +64,9 @@ def get_disk_usage(path: str = ".") -> str:
         path: Filesystem path whose volume should be checked. Defaults to the current directory.
     """
     try:
-        usage = psutil.disk_usage(workspace(path))
+        usage = psutil.disk_usage(str(workspace(path)))
     except OSError as exc:
-        return f"Disk error: {exc}"
+        return Failure(f"Disk error: {exc}")
 
     def gb(num_bytes: int) -> str:
         return f"{num_bytes / (1024**3):.1f} GB"
@@ -84,9 +87,9 @@ def get_dev_processes(limit: int = 15) -> str:
     capped = min(30, max(1, limit))
     rows: list[tuple[int, int, str, str]] = []
     try:
-        processes = psutil.process_iter(["pid", "name", "memory_info", "status"])
-    except psutil.Error as exc:
-        return f"Process error: {exc}"
+        processes = list(psutil.process_iter(["pid", "name", "memory_info", "status"]))
+    except (OSError, psutil.Error) as exc:
+        return Failure(f"Process error: {exc}")
 
     for proc in processes:
         try:

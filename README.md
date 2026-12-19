@@ -21,6 +21,25 @@ Set `GEMINI_API_KEY` in your environment or a private local `.env` before starti
 - Output redaction is best effort. Read previews carefully. Git inspection prompts because repository configuration can invoke helpers. Tests and development servers can run arbitrary project code with your user privileges and can read local files independently of Milo. Workspace checks and a reduced child environment do not sandbox project code.
 - Ctrl+C during a run cancels it. Use `/stop` at the next CLI prompt to stop servers started by this session. Exiting also requests cleanup. A started PID does not prove the server is healthy.
 
+## Working with the knowledge base
+
+Milo now tracks active sources in `.milo_brain/active.json` per workspace. An older Chroma collection is preserved on disk and excluded from new queries. To use older notes, ask Milo to ingest the original files again. This sends their text for embedding after approval and can incur API charges. Keep the old directory if you no longer have the originals.
+
+Ask Milo to use `ingest_documents` with one of these modes. Review the path list before approving.
+
+| Mode | Example request | Effect |
+| --- | --- | --- |
+| `update` | Index my notes directory | Skip unchanged files and replace changed ones. Empty text retires prior passages. |
+| `sync` | Sync only the notes directory | Also retire missing files within that directory. |
+| `remove` | Remove notes/draft.md from the index | Forget active passages without deleting the source file or uploading text. |
+| `rebuild` | Rebuild the entire workspace index | Re-embed every eligible document under the root and replace the active index only if all succeed. |
+
+Queries return source paths and chunk numbers. Weak matches can yield no answer. Listing sources returns 25 entries per page. A failed update preserves the previous version of the affected file and reports the failure. Sync and removal update search visibility. Inactive data may remain on disk after interruption, so these operations cannot guarantee secure erasure.
+
+## Developer workflows
+
+Use `read_file` to inspect UTF-8 text before a patch. Reads return up to 6,000 characters, starting at a one-based line number. Patches require a single match. Binary files and unsupported encodings are rejected. To check search availability, ask for a public query. A provider error means the search could not be verified. Milo does not automatically send it to a different provider.
+
 ## Development
 
 Run `python -m pytest -q` and `ruff check main.py milo tests` from the repository root with the virtual environment active and workspace overrides unset. Tests mock Gemini and embeddings. They run Ruff and short-lived local child processes.
