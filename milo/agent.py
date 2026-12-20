@@ -8,7 +8,16 @@ import httpx
 from google.genai import types
 
 from milo import policy
-from milo.safety import RISK_HIGH, Cancelled, Failure, dispatch, effect, redact, share
+from milo.safety import (
+    RISK_HIGH,
+    Cancelled,
+    Failure,
+    check_cancelled,
+    dispatch,
+    effect,
+    redact,
+    share,
+)
 
 
 class RunStopped(Exception):
@@ -16,6 +25,7 @@ class RunStopped(Exception):
 
 
 def _check(end):
+    check_cancelled()
     if monotonic() >= end:
         raise RunStopped("Agent deadline exceeded")
 

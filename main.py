@@ -10,7 +10,7 @@ from milo.planning import generate
 from milo.policy import ROOT
 from milo.process import stop_session
 from milo.registry import load_tools
-from milo.safety import Cancelled, approver, confirm, display
+from milo.safety import Cancelled, approver, confirm, display, review_all
 from milo.session import Session
 
 MODEL = "gemini-3.5-flash-lite"
@@ -44,9 +44,27 @@ def agent_config(tools):
     )
 
 
+def create_session(tools, client, model=MODEL):
+    """Share Gemini settings, planning and dispatch between both interfaces."""
+    tools_map = {fn.__name__: fn for fn in tools}
+
+    config = agent_config(tools)
+
+    def new_chat(history):
+        return client.chats.create(model=model, config=config, history=history)
+
+    return Session(
+        ROOT,
+        new_chat,
+        tools_map,
+        planner=lambda prompt, catalog: generate(client, model, prompt, catalog),
+    )
+
+
 def main() -> None:
     # Only the launching operator can opt into Python extension imports.
     extras = os.environ.get("MILO_TOOL_MODULES", "").split(",")
+    review_all.set(os.getenv("MILO_APPROVALS", "high") != "high")
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -54,21 +72,8 @@ def main() -> None:
 
     approver.set(confirm)
     tools = load_tools(extras)
-    tools_map = {fn.__name__: fn for fn in tools}
-
     client = genai.Client(api_key=api_key, http_options={"timeout": 30000})
-    config = agent_config(tools)
-
-    def new_chat(history):
-        return client.chats.create(model=MODEL, config=config, history=history)
-
-    session = Session(
-        ROOT,
-        new_chat,
-        tools_map,
-        planner=lambda prompt, catalog: generate(client, MODEL, prompt, catalog),
-    )
-
+    session = create_session(tools, client)
     print(
         display(
             f"Milo Online. Workspace {ROOT!s}. Temporary chat. Type /help for commands or exit to quit."
@@ -76,6 +81,10 @@ def main() -> None:
     )
     for fn in tools:
         print(f"  - {fn.__name__} [{getattr(fn, '_milo_risk', 'low')}]")
+    if not review_all.get():
+        print(
+            "High risk only. Tool results and matching notes go to Gemini automatically. Search queries go to DuckDuckGo."
+        )
     print()
 
     while True:

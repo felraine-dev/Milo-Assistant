@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from milo.policy import ROOT, workspace
-from milo.safety import Action, Failure, approve, deadline
+from milo.safety import Action, Cancelled, Failure, approve, check_cancelled, deadline
 
 _owned = {}
 _GIT = {
@@ -173,7 +173,15 @@ def _run(argv, cwd, timeout, launch=False):
     reader = threading.Thread(target=drain, daemon=True)
     try:
         reader.start()
-        code = proc.wait(timeout=limit)
+        end = monotonic() + limit
+        while True:
+            check_cancelled()
+            try:
+                code = proc.wait(timeout=min(0.2, max(0, end - monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if monotonic() >= end:
+                    raise
         reader.join(timeout=1)
         if reader.is_alive():
             _stop(proc)
@@ -181,7 +189,7 @@ def _run(argv, cwd, timeout, launch=False):
     except subprocess.TimeoutExpired as exc:
         _stop(proc)
         raise TimeoutError("Command timed out") from exc
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Cancelled):
         _stop(proc)
         raise
     text = output[:65536].decode("utf-8", errors="replace")
@@ -197,7 +205,8 @@ def git(cwd, args):
         raise ValueError("Expected a repository root")
     argv = _argv("git", args, cwd)
     approve(
-        f"Inspect trusted repository {cwd} with {argv!r}? Local Git configuration can run helpers."
+        f"Inspect trusted repository {cwd} with {argv!r}? Local Git configuration can run helpers.",
+        routine=True,
     )
     return _run(argv, cwd, 30)
 

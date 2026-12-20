@@ -85,6 +85,22 @@ def _excerpt(turn):
     return f"Q {_clip(question, 140)} | A {_clip(' '.join(answer.split()), 220)}"
 
 
+def chat_title(question):
+    """Use the first request as a local title without another model call."""
+    text = " ".join(redact(question).split())
+    text = re.sub(
+        r"^(?:(?:hi|hey|hello)(?: milo)?[,! ]+)?(?:(?:can|could|would) you )?(?:please )?(?:help me (?:with )?)?",
+        "",
+        text,
+        flags=re.I,
+    ).strip(" .?!")
+    if not text:
+        return "Saved chat"
+    if len(text) > 52:
+        text = (text[:52].rsplit(" ", 1)[0] or text[:52]) + "…"
+    return text[:1].upper() + text[1:]
+
+
 @dataclass
 class Context:
     """Bound prior text independently of the active tool exchange."""
@@ -94,6 +110,7 @@ class Context:
     version: int = 0
     chat_id: int | None = None
     total: int = 0
+    pending_save: bool = False
 
     def append(self, turn, usage):
         self.version += 1
@@ -206,21 +223,26 @@ class MemoryStore:
 
     def save(self, ctx, turn, usage):
         """Commit the turn and its updated summary in one SQLite transaction."""
-        with self._db() as db:
+        chat_id = ctx.chat_id
+        with self._db(create=ctx.pending_save) as db:
+            if ctx.pending_save:
+                chat_id = db.execute(
+                    "INSERT INTO chats(title) VALUES (?)", (chat_title(turn.question),)
+                ).lastrowid
             # A version mismatch means another session advanced or deleted the chat.
             # Stop before inserting a turn based on stale history.
             if (
                 db is None
                 or not db.execute(
                     "UPDATE chats SET summary=?,version=?,total=? WHERE id=? AND version=?",
-                    (ctx.summary, ctx.version, ctx.total, ctx.chat_id, ctx.version - 1),
+                    (ctx.summary, ctx.version, ctx.total, chat_id, ctx.version - 1),
                 ).rowcount
             ):
                 raise ValueError("Chat changed or was deleted. Resume again.")
             db.execute(
                 "INSERT INTO turns VALUES (?,?,?,?,?,?,?)",
                 (
-                    ctx.chat_id,
+                    chat_id,
                     ctx.version,
                     turn.question,
                     turn.answer,
@@ -229,6 +251,9 @@ class MemoryStore:
                     usage.total,
                 ),
             )
+
+        ctx.chat_id = chat_id
+        ctx.pending_save = False
 
     def history(self, chat_id, page=1):
         if page < 1:
