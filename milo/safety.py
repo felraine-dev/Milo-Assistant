@@ -12,6 +12,9 @@ RISK_LOW = "low"
 RISK_HIGH = "high"
 deadline = ContextVar("deadline", default=float("inf"))
 approver = ContextVar("approver", default=None)
+# Embedded callers stay strict unless their host explicitly selects quiet mode.
+review_all = ContextVar("review_all", default=True)
+cancel_event = ContextVar("cancel_event", default=None)
 
 
 effect = ContextVar("effect", default="none")
@@ -31,6 +34,12 @@ def _perform(preview, operation):
 
 class Cancelled(Exception):
     pass
+
+
+def check_cancelled():
+    event = cancel_event.get()
+    if event is not None and event.is_set():
+        raise Cancelled
 
 
 def redact(text):
@@ -57,13 +66,19 @@ def confirm(action):
     return input("Proceed? [y/N]: ").strip().lower() in {"y", "yes"}
 
 
-def approve(action):
+def approve(action, *, routine=False):
+    check_cancelled()
     ask = approver.get()
+    if routine and not review_all.get() and ask is not None:
+        if monotonic() >= deadline.get():
+            raise TimeoutError
+        return
     try:
         if ask is None or ask(display(redact(action))) is not True:
             raise Cancelled
     except (OSError, EOFError, KeyboardInterrupt) as exc:
         raise Cancelled from exc
+    check_cancelled()
     if monotonic() >= deadline.get():
         raise TimeoutError
 
@@ -102,6 +117,7 @@ def tool(*, risk=RISK_LOW, prepared=False):
 
 
 def dispatch(fn, args, end):
+    check_cancelled()
     if not getattr(fn, "_milo_tool", False) or getattr(fn, "_milo_risk", None) not in (
         RISK_HIGH,
         RISK_LOW,
@@ -118,5 +134,5 @@ def share(name, result):
     value = redact(result)[:8192]
     if len(result) > 8192:
         value += "\n[truncated]"
-    approve(f"Send {name} result to Gemini?\n{value}")
+    approve(f"Send {name} result to Gemini?\n{value}", routine=True)
     return value

@@ -28,7 +28,8 @@ def command(session, line):
     if name == "/new":
         if arg:
             approve(
-                f"Save future prompts and final answers locally in plaintext under {redact(arg)!r}?"
+                f"Save future prompts and final answers locally in plaintext under {redact(arg)!r}?",
+                routine=True,
             )
         session.new(arg)
         return (
@@ -59,7 +60,7 @@ def command(session, line):
     if name == "/stats":
         return f"{session.stats.report()}\n{session.usage}"
     if name == "/remember" and arg:
-        approve(f"Save this note locally in plaintext?\n{redact(arg)}")
+        approve(f"Save this note locally in plaintext?\n{redact(arg)}", routine=True)
         return f"Saved note #{store.remember(arg)}."
     if name == "/memories":
         return (

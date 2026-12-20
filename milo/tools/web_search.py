@@ -9,7 +9,7 @@ def web_search(query: str, max_results: int = 5) -> str:
     """Search the live web using DuckDuckGo and return formatted results."""
     query = redact(query)[:512]
     max_results = min(10, max(1, max_results))
-    approve(f"Send search query to DuckDuckGo? {query!r}")
+    approve(f"Send search query to DuckDuckGo? {query!r}", routine=True)
     try:
         with DDGS(timeout=10) as ddgs:
             results = list(

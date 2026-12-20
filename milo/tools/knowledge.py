@@ -15,7 +15,17 @@ from pypdf import PdfReader
 
 from milo import index
 from milo.policy import GENERATED, ROOT, workspace
-from milo.safety import RISK_HIGH, Action, Failure, approve, deadline, redact, tool
+from milo.safety import (
+    RISK_HIGH,
+    Action,
+    Cancelled,
+    Failure,
+    approve,
+    check_cancelled,
+    deadline,
+    redact,
+    tool,
+)
 
 _EMBED_MODEL = "gemini-embedding-001"
 _CHUNKER = "chars-800-150-v1"
@@ -29,6 +39,7 @@ def _client():
 def _embed_texts(texts):
     vectors = []
     for start in range(0, len(texts), 32):
+        check_cancelled()
         if monotonic() >= deadline.get():
             raise TimeoutError
         batch = texts[start : start + 32]
@@ -187,6 +198,7 @@ def _index(target, mode, previous, manifest, changed, removed):
         reports = []
         failed = False
         for name, digest in changed.items():
+            check_cancelled()
             if monotonic() >= deadline.get():
                 raise TimeoutError
             try:
@@ -210,7 +222,7 @@ def _index(target, mode, previous, manifest, changed, removed):
                 index.stage(store, state, name, chunks, vectors, digest)
                 state["dimensions"] = len(vectors[0])
                 reports.append(f"{name} indexed {len(chunks)} chunks")
-            except TimeoutError:
+            except (TimeoutError, Cancelled):
                 raise
             except Exception as exc:  # noqa: BLE001 - retain the previous source on extraction or provider failures
                 failed = True
@@ -223,6 +235,7 @@ def _index(target, mode, previous, manifest, changed, removed):
         for name in removed:
             state["sources"].pop(name, None)
             reports.append(f"{name} removed")
+        check_cancelled()
         index.publish(ROOT, state)
         try:
             index.retire(ROOT, previous, state, store)
@@ -248,7 +261,7 @@ def query_knowledge_base(query: str, top_k: int = 4) -> str:
     query = redact(query.strip())[:1024]
     if not query or not 1 <= top_k <= 10:
         raise ValueError("Invalid query")
-    approve(f"Send query to Gemini embeddings? {query!r}")
+    approve(f"Send query to Gemini embeddings? {query!r}", routine=True)
     vector = _vectors([query], state)
     return retrieve(index.collection(ROOT, state), state, vector, top_k)
 

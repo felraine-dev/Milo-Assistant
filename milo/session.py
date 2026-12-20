@@ -79,11 +79,15 @@ class Session:
     def new(self, title=""):
         self.context = self.store.create(title) if title else Context()
 
+    def new_saved(self):
+        self.context = Context(pending_save=True)
+
     def resume(self, chat_id):
         ctx = self.store.resume(chat_id)
         if ctx.version:
             approve(
-                f"Resume chat {chat_id}? Share this saved context with Gemini on subsequent turns:\n{ctx.preview()}"
+                f"Resume chat {chat_id}? Share this saved context with Gemini on subsequent turns:\n{ctx.preview()}",
+                routine=True,
             )
         self.context = ctx
 
@@ -99,7 +103,8 @@ class Session:
         if notes:
             approve(
                 "Send matching saved notes to Gemini for this request?\n"
-                + "\n".join(notes)
+                + "\n".join(notes),
+                routine=True,
             )
         if not notes and not self.context.summary:
             return question
@@ -120,6 +125,11 @@ class Session:
 
     def _events(self, question, planned):
         try:
+            if self.context.pending_save:
+                approve(
+                    "Save future prompts and answers locally in plaintext? The first prompt will supply the chat title.",
+                    routine=True,
+                )
             if planned:
                 if not self.planner or not question.strip():
                     yield {
@@ -171,7 +181,7 @@ class Session:
                 turn = Turn(redact(question), redact(event["content"]))
                 updated = deepcopy(self.context)
                 updated.append(turn, self.usage)
-                if updated.chat_id is not None:
+                if updated.chat_id is not None or updated.pending_save:
                     try:
                         self.store.save(updated, turn, self.usage)
                     except (ValueError, OSError, sqlite3.Error):
@@ -181,6 +191,7 @@ class Session:
                         # Keep the answer available without writing later turns
                         # into a saved chat that may now have a different history.
                         updated.chat_id = None
+                        updated.pending_save = False
                 self.context = updated
             elif event["type"] in {"error", "cancelled"}:
                 self.new()

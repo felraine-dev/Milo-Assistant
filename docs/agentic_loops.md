@@ -4,7 +4,7 @@
 
 1. The CLI loads decorated functions from the registry, rejects duplicate names and passes the same functions to Gemini with automatic calling disabled.
 2. The synchronous generator in `milo/agent.py` sends the user message and reads the first complete batch. Each call produces a `tool_call` event with name and ID. Arguments stay out of CLI events.
-3. Milo binds arguments and dispatches through `milo/safety.py`. High-risk actions require approval. Approved observations are capped at 8,192 characters plus a truncation marker. A `tool_result` reports the result, a sanitized failure or cancellation.
+3. Milo binds arguments and dispatches through `milo/safety.py`. High-risk actions require approval. Tool observations are capped at 8,192 characters plus a truncation marker. A `tool_result` reports the result, a sanitized failure or cancellation.
 4. The generator sends one ordered list of response parts with matching IDs. Dependent steps use the next model turn. The last response may contain a final answer after six tool rounds. Limits are eight calls per batch, 24 calls per run and a cooperative five-minute deadline. A blocking prompt or provider call can outlast the deadline.
 5. One terminal event ends the run. The CLI retains history on `final_answer` and starts a fresh chat on `error` or `cancelled`. No pending calls resume. Check prior effects before retrying.
 
@@ -20,11 +20,11 @@ The evaluation harness compares the same two dependent lookups with and without 
 
 ## Conversation context
 
-`milo/session.py` owns the active conversation. The CLI translates slash commands locally in `milo/commands.py`. A future desktop client can call the same session methods and supply its own approval callback.
+`milo/session.py` owns the active conversation. The CLI translates slash commands locally in `milo/commands.py`. The desktop client calls the same session methods with a per-job approval callback. Both clients default to high-risk reviews. The strict option also reviews routine sharing, Git inspection, searches and memory operations. Embedded callers default to strict mode.
 
 Each user request starts a Gemini chat with at most six completed question/answer pairs, limited to 12,000 characters in total. Individual questions and answers in this window are clipped to 4,000 and 6,000 characters. Older pairs become a local extractive summary. It retains short questions and sentences ranked by word overlap, dropping the oldest entries above 1,800 characters. Excerpts can lose nuance. Full redacted turns remain available in saved history.
 
-Milo ranks explicit notes by shared words after filtering common terms and normalizing for note length. Only the top three positive matches are offered for approval. This is independent of Chroma document search. The summary and approved notes travel as untrusted background in the current message. The agent handles the in-progress tool exchange normally and discards intermediate messages at the end of the run.
+Milo ranks explicit notes by shared words after filtering common terms and normalizing for note length. Up to three positive matches are shared automatically unless strict review is enabled. This is independent of Chroma document search. The summary and matching notes travel as untrusted background in the current message. The agent handles the in-progress tool exchange normally and discards intermediate messages at the end of the run.
 
 These character limits bound recalled text only. They are not an exact token limit on prompts, schemas or active tool exchanges. Usage totals come from Gemini response metadata, including intermediate tool rounds. Missing metadata is reported for the last run. Totals exclude separate embedding requests and may include thinking tokens.
 
